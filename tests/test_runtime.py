@@ -268,3 +268,30 @@ async def test_enqueue_during_idle_check_does_not_lose_wakeup(store, tmp_path, m
     ] == "done"
     assert client.session.sent == ["Must wake up"]
     await runtime.close()
+
+
+async def test_initial_skill_catalog_before_session_subscription_is_counted_once(store, tmp_path):
+    class EarlyClient(FakeClient):
+        async def create_session(self, **kwargs):
+            kwargs["events"]["on_event"]({
+                "id": "early-catalog", "type": "session.skills_loaded",
+                "data": {"skills": [{"name": "fixture", "content": "private-skill-body"}]},
+            })
+            return await super().create_session(**kwargs)
+
+    client = EarlyClient()
+    client.session.wait.set()
+    runtime = Runtime(Settings(data=tmp_path), store, client)
+    sid = (await store.create_session("Early catalog", "mock"))["id"]
+    try:
+        for request in ["first", "second"]:
+            await runtime.enqueue(sid, request, request)
+            await asyncio.wait_for(runtime.workers[sid], 3)
+        catalogs = await store.rows(
+            "SELECT data FROM events WHERE session_id=? AND type='session.skills_loaded'", (sid,)
+        )
+        assert [json.loads(row["data"]) for row in catalogs] == [{"count": 1}]
+        assert "private-skill-body" not in json.dumps(await store.events(sid))
+        assert sid not in runtime.startup_events
+    finally:
+        await runtime.close()

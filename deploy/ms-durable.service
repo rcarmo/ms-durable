@@ -1,0 +1,25 @@
+[Unit]
+Description=MS Durable
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=ms-durable
+Group=ms-durable
+WorkingDirectory=/opt/ms-durable/app
+EnvironmentFile=/etc/ms-durable/service.env
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=COPILOT_CLI_EXTRACT_DIR=/opt/ms-durable/copilot
+Environment=TMPDIR=/run/ms-durable
+RuntimeDirectory=ms-durable
+RuntimeDirectoryMode=0700
+UMask=0077
+ExecStart=/opt/ms-durable/venv/bin/python -m agent
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

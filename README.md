@@ -22,7 +22,7 @@ Set `COPILOT_GITHUB_TOKEN` for Copilot authentication. If it's unset, the server
 
 Use one Uvicorn worker per data directory. An advisory lock rejects a second server using the same directory (humans and agents get creative, especially when running tests). Do not restart the server from one of its own active tools. It won't like it.
 
-For remote access, use HTTPS directly or through a reverse proxy that forwards server-sent events (SSE) without buffering. The app does not manage certificates or install a service (I had Azure PaaS or an App Gateway in mind). See [configuration](docs/reference.md#configuration) for bind addresses, TLS, credentials and workspace paths.
+For remote access, use HTTPS directly or through a reverse proxy that forwards server-sent events (SSE) without buffering. The app does not manage certificates or install a service automatically (I had Azure PaaS or an App Gateway in mind). For a persistent host install, use the [systemd example](docs/systemd.md); keep its Python environment and Copilot runtime outside temporary build storage. See [configuration](docs/reference.md#configuration) for bind addresses, TLS, credentials and workspace paths.
 
 ## Run in a container
 

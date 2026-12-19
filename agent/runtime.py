@@ -66,6 +66,7 @@ class Runtime:
         self.client = client
         self.sessions = {}
         self.creating = {}
+        self.startup_events = {}
         self.workers = {}
         self.active = {}
         self.approvals = {}
@@ -243,6 +244,7 @@ class Runtime:
             await self.store.delete_session(sid)
             self.workers.pop(sid, None)
             self.summary_cache.pop(sid, None)
+            self.startup_events.pop(sid, None)
             self.wakeups.pop(sid, None)
             self.abort_epochs.pop(sid, None)
             self.quarantined.discard(sid)
@@ -1045,13 +1047,19 @@ class Runtime:
             if sid in self.creating:
                 return await asyncio.shield(self.creating[sid])
             row = await self.store.session(sid)
+
+            def capture_initial(value):
+                # Recent runtimes publish the initial catalog before create/resume returns.
+                if sid in self.startup_events and wire(value).get("type") == "session.skills_loaded":
+                    self.startup_events[sid] = value
+
             options = dict(  # noqa: C408 — mirrors SDK keyword options
                 model=row["model"],
                 inference=self.providers.inference(),
                 github={"capi": {"enabled": self.capi_available}},
                 working_directory=str(self.settings.working_directory),
                 permissions={"on_request": lambda req, inv: self.permission(sid, req, inv)},
-                events={"streaming": True},
+                events={"streaming": True, "on_event": capture_initial},
                 tools={"definitions": self.tools(sid)},
                 skills={"enabled": True, "directories": self.settings.skill_directories},
                 mcp={"servers": self.mcp_servers},
@@ -1109,6 +1117,7 @@ class Runtime:
             )
 
             async def construct():
+                self.startup_events[sid] = None
                 if row["initialized"] or transcript_exists:
                     session = await self.client.resume_session(
                         sid, continue_pending_work=False, allow_transcript_recovery=False, **options
@@ -1127,8 +1136,8 @@ class Runtime:
 
             def settled(result):
                 self.creating.pop(sid, None)
-                if not result.cancelled():
-                    result.exception()  # Retrieve failures even after admission was cancelled.
+                if result.cancelled() or result.exception() is not None:
+                    self.startup_events.pop(sid, None)
 
             task.add_done_callback(settled)
             return await asyncio.shield(task)
@@ -1229,6 +1238,8 @@ class Runtime:
 
                 consumer = asyncio.create_task(consume())
                 unsubscribe = session.on(event)
+                if initial := self.startup_events.pop(sid, None):
+                    event(initial)
                 if turn.get("kind") == "compact":
                     sending = asyncio.create_task(
                         session.rpc.history.compact(
