@@ -9,8 +9,8 @@ cffi==2.1.1
 charset-normalizer==3.5.3
 click==8.5.1
 cryptography==51.0.1
-fastapi==0.168.3
-gherkin-official==43.1.1
+fastapi==0.168.4
+gherkin-official==43.1.2
 h11==0.16.0
 httpcore==1.0.9
 httpx==0.29.0
@@ -39,7 +39,7 @@ python-dateutil==4.0.0
 requests==2.34.2
 ruff==0.17.8
 six==1.17.0
-starlette==1.11.1
+starlette==1.11.2
 typing-inspection==0.4.5
 typing_extensions==4.16.0
 tzdata==2026.6
