@@ -904,3 +904,79 @@ async def test_timing_pages_turns_without_tool_payloads(store):
     assert first_turn["calls"][0]["start"] - first_turn["sdk_received"] == pytest.approx(1.5)
     with pytest.raises(KeyError):
         await store.timing("missing")
+
+
+@pytest.mark.asyncio
+async def test_timing_ignores_zero_timestamps_outliers_and_caches_settled_turns(store, monkeypatch):
+    from agent import timing as timing_mod
+
+    sid = (await store.create_session("timing-perf", "mock"))["id"]
+    tid = (await store.submit(sid, "fix freeze", "r-perf"))["id"]
+    await store.execute(
+        "UPDATE turns SET status='done', created_at=0, finished_at=1798122405 WHERE id=?",
+        (tid,),
+    )
+    # Synthetic ts=0 activity + 1970 user.message outlier alongside real 2026 call timestamps.
+    await store.event(sid, tid, "user.message", {}, ts=1.0)
+    await store.event(sid, tid, "app.instructions_loaded", {}, ts=0)
+    await store.event(sid, tid, "assistant.turn_start", {}, ts=1_798_122_400.0)
+    await store.event(sid, tid, "assistant.turn_end", {}, ts=1_798_122_404.5)
+
+    builds = 0
+    real_build = timing_mod.build_turn
+
+    def counted_build(*args, **kwargs):
+        nonlocal builds
+        builds += 1
+        return real_build(*args, **kwargs)
+
+    monkeypatch.setattr(timing_mod, "build_turn", counted_build)
+
+    first = (await store.timing(sid))["turns"][0]
+    assert builds == 1
+    assert first["start"] == 1_798_122_400.0
+    assert first["end"] == 1_798_122_404.5
+    assert first["received"] is None
+    assert first["activity"] == [{"kind": "app.instructions_loaded", "at": None}]
+
+    # Repeat poll reuses cached settled turn without rebuilding or reparsing events.
+    second = (await store.timing(sid))["turns"][0]
+    assert builds == 1
+    assert second == first
+
+    # Appending a late event bumps max_seq and invalidates the cached build cleanly.
+    await store.event(sid, tid, "skill.invoked", {"name": "audit"}, ts=1_798_122_405.0)
+    third = (await store.timing(sid))["turns"][0]
+    assert builds == 2
+    assert third["end"] == 1_798_122_405.0
+
+
+@pytest.mark.asyncio
+async def test_timing_cache_tracks_approval_and_transcript_changes(store):
+    sid = (await store.create_session("old timing", "mock"))["id"]
+    tid = (await store.submit(sid, "prompt", "r"))["id"]
+    await store.execute("UPDATE turns SET status='done' WHERE id=?", (tid,))
+    await store.event(sid, tid, "assistant.turn_start", {}, "old-start")
+    await store.execute("UPDATE events SET ts=NULL WHERE sdk_id='old-start'")
+
+    async def timing_turn():
+        return (await store.timing(sid))["turns"][0]
+
+    assert (await timing_turn())["start"] is None
+    await store.execute(
+        "INSERT INTO sdk_files VALUES(?,?,?,0,1)",
+        (sid, "/session-state/events.jsonl", b'{"id":"old-start","timestamp":100}'),
+    )
+    assert (await timing_turn())["start"] == 100
+    await store.execute(
+        "UPDATE sdk_files SET content=?,mtime=2 WHERE namespace=?",
+        (b'{"id":"old-start","timestamp":101}', sid),
+    )
+    assert (await timing_turn())["start"] == 101
+    await store.execute(
+        "INSERT INTO approvals(id,session_id,turn_id,request,status,created_at) VALUES(?,?,?,?,?,?)",
+        ("gate", sid, tid, "{}", "pending", 102),
+    )
+    assert (await timing_turn())["approvals"][0]["status"] == "pending"
+    await store.execute("UPDATE approvals SET status='approved',resolved_at=103 WHERE id='gate'")
+    assert (await timing_turn())["approvals"][0]["resolved"] == 103

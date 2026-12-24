@@ -109,4 +109,48 @@ export async function timingPaint(page: Page, url: string, root: string, theme: 
   await page.setViewportSize({width:390,height:780});
   const layout=await page.locator('.tt-chart').evaluate(el=>({width:el.clientWidth,scroll:el.scrollWidth,page:document.documentElement.scrollWidth}));
   if(layout.width<150 || layout.scroll<=layout.width || layout.page>390)throw Error('Timing chart does not scroll within mobile pane: '+JSON.stringify(layout));
+  // Pathological 57-year span + >4 historical turns: caps SVG width & ticks, auto-collapses older turns, and lazily mounts on click.
+  const sevenTurns = Array.from({length:7}, (_, idx) => ({
+    ...turn,
+    id: idx === 0 ? turn.id : `hist-${idx+1}`,
+    number: idx+1,
+    start: idx === 6 ? 1 : 100 + idx * 20,
+    end: idx === 6 ? 1_800_000_000 : 118 + idx * 20,
+  }));
+  const dense = sevenTurns[5];
+  dense.start = turn.start;
+  dense.end = turn.end;
+  dense.approvals = [];
+  dense.tools = Array.from({length:200}, (_, i) => tool('tool ' + i, 102.01 + i * .05, 102.06 + i * .05));
+  await page.setViewportSize({width:1250,height:680});
+  await page.route('**/api/sessions/*/timing*',r=>r.fulfill({json:{turns:sevenTurns,more:false}}));
+  await page.locator('#timing-close').click(); await page.locator('#timing-toggle').click();
+  await page.locator('.tt[data-turn="hist-7"] svg.timing').waitFor();
+  const perfCheck = await page.evaluate(() => {
+    const cards = [...document.querySelectorAll<HTMLElement>('#timing-turns .tt')];
+    const collapsedFlags = cards.map(c => c.hasAttribute('data-collapsed'));
+    const mountedSvgs = document.querySelectorAll('#timing-turns svg.timing').length;
+    const outlierSvg = document.querySelector<SVGSVGElement>('.tt[data-turn="hist-7"] svg.timing')!;
+    const w = Number(outlierSvg.getAttribute('width'));
+    const ticks = outlierSvg.querySelectorAll('.grid').length;
+    return {collapsedFlags, mountedSvgs, w, ticks};
+  });
+  if(JSON.stringify(perfCheck.collapsedFlags)!==JSON.stringify([true,true,true,true,false,false,false]))throw Error('Expected oldest 4 of 7 turns auto-collapsed: '+JSON.stringify(perfCheck));
+  if(perfCheck.mountedSvgs!==3)throw Error('Expected lazy SVG mount on collapsed turns: '+JSON.stringify(perfCheck));
+  if(!(perfCheck.w>0 && perfCheck.w<=32768 && perfCheck.ticks>0 && perfCheck.ticks<=64))throw Error('Pathological span exceeded SVG width/tick cap: '+JSON.stringify(perfCheck));
+  const denseChart = page.locator('.tt[data-turn="hist-6"] svg.timing');
+  if(await denseChart.locator('rect.tool').count()!==200 || await denseChart.locator('.dep').count()!==400)throw Error('Dense turn lost bars or connectors');
+  const first = page.locator('.tt[data-turn="paint"]');
+  await first.locator('.tt-head').click();
+  await first.locator('svg.timing').waitFor();
+  await page.locator('#timing-zoom-in').click();
+  if(await first.locator('.tt-head').getAttribute('aria-expanded')!=='true')throw Error('Zoom reset an expanded historical turn');
+  // A changed sibling must not detach a settled card or its focused header.
+  sevenTurns[6] = {...sevenTurns[6], prompt:'Updated turn'};
+  if(!await first.locator('.tt-head').evaluate(async el => {
+    (el as HTMLElement).focus();
+    await loadTiming(timing.ctx, true);
+    return el.isConnected && document.activeElement===el &&
+      document.querySelector('.tt[data-turn="hist-7"] .tt-excerpt')?.textContent==='Updated turn';
+  }))throw Error('Timing refresh did not preserve the settled card and its focus');
 }

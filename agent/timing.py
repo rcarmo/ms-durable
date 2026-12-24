@@ -9,7 +9,9 @@ no timestamp (older rows), which is anchored to its recorded response.
 from __future__ import annotations
 
 import json
+from bisect import bisect_left
 from datetime import datetime
+from itertools import pairwise
 from math import isfinite
 
 # Event types the timing view reads. Streaming deltas are excluded: they are numerous
@@ -36,16 +38,25 @@ TYPES = (
 )
 
 TEXT_LIMIT = 600
+MAX_OUTLIER_LAG_SEC = 86_400 * 7
+MAX_TIMESTAMP_SEC = 8_640_000_000_000  # Browser Date range.
+
+
+def valid_ts(value):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value) if 0 < value <= MAX_TIMESTAMP_SEC else None
+    return None
 
 
 def parse_time(value):
-    if isinstance(value, (int, float)):
-        return float(value)
+    num = valid_ts(value)
+    if num is not None or isinstance(value, (int, float)):
+        return num
     if not isinstance(value, str) or not value:
         return None
     try:
-        return datetime.fromisoformat(value).timestamp()
-    except ValueError:
+        return valid_ts(datetime.fromisoformat(value).timestamp())
+    except (ValueError, OverflowError, OSError):
         return None
 
 
@@ -123,16 +134,24 @@ def build_turn(turn, events, approvals, times):
     """
 
     def when(row):
-        return row.get("ts") if row.get("ts") is not None else times.get(row.get("sdk_id") or "")
+        raw = row.get("ts")
+        if raw is not None:
+            return valid_ts(raw)
+        return valid_ts(times.get(row.get("sdk_id") or ""))
 
     calls, tools, compactions, notes, activity = [], [], [], [], []
-    by_tool, by_api = {}, {}
+    by_tool, by_api, tools_by_key = {}, {}, {}
     call = None
-    user = started = None
+    user = None
     host = {}
     for row in events:
         kind, data, t = row["type"], row["data"] or {}, when(row)
-        if kind in {"app.instructions_loaded", "app.instruction_discovered", "session.skills_loaded", "app.context_read"}:
+        if kind in {
+            "app.instructions_loaded",
+            "app.instruction_discovered",
+            "session.skills_loaded",
+            "app.context_read",
+        }:
             item = {"kind": kind, "at": t}
             if kind == "session.skills_loaded":
                 # Older rows stored the full catalog. Expose only its size.
@@ -143,7 +162,12 @@ def build_turn(turn, events, approvals, times):
                     item["count"] = len(skills)
             elif kind == "app.context_read":
                 name, elapsed = data.get("name"), number(data.get("duration_ms"))
-                if name not in ("AGENTS.md", "SKILL.md") or elapsed is None or not isfinite(elapsed) or elapsed < 0:
+                if (
+                    name not in ("AGENTS.md", "SKILL.md")
+                    or elapsed is None
+                    or not isfinite(elapsed)
+                    or elapsed < 0
+                ):
                     continue
                 item.update(name=name, duration_ms=elapsed)
             activity.append(item)
@@ -181,19 +205,20 @@ def build_turn(turn, events, approvals, times):
         elif kind == "tool.execution_start":
             tid = data.get("toolCallId")
             origin = by_tool.get(tid)
-            tools.append(
-                {
-                    "key": tid,
-                    "name": data.get("toolName") or data.get("mcpToolName") or "tool",
-                    "server": data.get("mcpServerName"),
-                    "call": origin[0] if origin else (call["index"] if call else None),
-                    "requested": origin[1] if origin else None,
-                    "start": t,
-                    "end": None,
-                }
-            )
+            entry = {
+                "key": tid,
+                "name": data.get("toolName") or data.get("mcpToolName") or "tool",
+                "server": data.get("mcpServerName"),
+                "call": origin[0] if origin else (call["index"] if call else None),
+                "requested": origin[1] if origin else None,
+                "start": t,
+                "end": None,
+            }
+            tools.append(entry)
+            tools_by_key.setdefault(tid, []).append(entry)
         elif kind == "tool.execution_complete":
-            item = next((x for x in reversed(tools) if x["key"] == data.get("toolCallId")), None)
+            bucket = tools_by_key.get(data.get("toolCallId"))
+            item = bucket[-1] if bucket else None
             if item is None:
                 continue
             item["end"] = t
@@ -241,18 +266,24 @@ def build_turn(turn, events, approvals, times):
             }
         call.pop("usage_at", None)
 
-    # Results go back to the next model call that starts after the tool finishes.
+    # Results go back to the first later model call starting at or after completion.
+    # Use binary search for chronological starts, preserving SDK order on clock skew.
+    timed_calls = [c for c in calls if c["start"] is not None]
+    starts = [c["start"] for c in timed_calls]
+    ordered = all(a <= b for a, b in pairwise(starts))
+    indices = [c["index"] for c in timed_calls]
     for item in tools:
         if item["end"] is None:
             continue
-        nxt = next(
-            (
-                c
-                for c in calls
-                if c["index"] > (item["call"] or 0) and (c["start"] or 0) >= item["end"]
-            ),
-            None,
-        )
+        after = (item["call"] or 0) + 1
+        if ordered:
+            i = bisect_left(starts, item["end"], lo=bisect_left(indices, after))
+            nxt = timed_calls[i] if i < len(timed_calls) else None
+        else:
+            nxt = next(
+                (c for c in timed_calls if c["index"] >= after and c["start"] >= item["end"]),
+                None,
+            )
         item["returns_to"] = nxt["index"] if nxt else None
 
     gates = []
@@ -263,8 +294,8 @@ def build_turn(turn, events, approvals, times):
             request = {}
         tool_call = request.get("toolCallId")
         gate = {
-            "requested": a["created_at"],
-            "resolved": a.get("resolved_at"),
+            "requested": valid_ts(a["created_at"]),
+            "resolved": valid_ts(a.get("resolved_at")),
             "status": a["status"],
             "tool": request.get("toolName") or request.get("kind"),
             "kind": request.get("kind"),
@@ -272,7 +303,8 @@ def build_turn(turn, events, approvals, times):
             "index": index,
         }
         gates.append(gate)
-        owner = next((x for x in tools if tool_call and x["key"] == tool_call), None)
+        bucket = tools_by_key.get(tool_call) if tool_call else None
+        owner = bucket[0] if bucket else None
         # Without a recorded call ID, keep the gate on the turn. Overlapping
         # execution alone cannot identify the tool that requested permission.
         if owner is not None:
@@ -286,19 +318,30 @@ def build_turn(turn, events, approvals, times):
     for item in tools:
         item.pop("key", None)
 
-    marks = [t for t in [user, *[c["start"] for c in calls], *[x["start"] for x in tools]] if t]
-    marks += [a["at"] - a.get("duration_ms", 0) / 1000 for a in activity if a["at"] is not None]
+    step_marks = [
+        t
+        for t in [
+            *[c["start"] for c in calls],
+            *[x["start"] for x in tools],
+            *[c["start"] for c in compactions],
+            *[a["at"] - a.get("duration_ms", 0) / 1000 for a in activity if a["at"] is not None],
+        ]
+        if valid_ts(t) is not None
+    ]
+    # An SDK receipt far before any recorded work is not a useful axis anchor.
+    if user is not None and (not step_marks or min(step_marks) - user <= MAX_OUTLIER_LAG_SEC):
+        step_marks.append(user)
     ends = [
         t
         for t in [
             *[c["end"] for c in calls],
             *[x["end"] for x in tools],
             *[c["end"] for c in compactions],
+            *[a["at"] for a in activity if a["at"] is not None],
         ]
-        if t
+        if valid_ts(t) is not None
     ]
-    ends += [a["at"] for a in activity if a["at"] is not None]
-    started = host.get("app.turn_started")
+    started = valid_ts(host.get("app.turn_started"))
     return {
         "id": turn["id"],
         "kind": turn.get("kind") or "prompt",
@@ -306,11 +349,11 @@ def build_turn(turn, events, approvals, times):
         "number": turn.get("number"),
         # A short first-line excerpt identifies the turn; the full prompt is in the chat.
         "prompt": clip(" ".join((turn.get("prompt") or "").split()), 80),
-        "received": turn.get("created_at"),
+        "received": valid_ts(turn.get("created_at")),
         "started": started,
-        "sdk_received": user,
-        "finished": turn.get("finished_at"),
-        "start": min(marks) if marks else None,
+        "sdk_received": valid_ts(user),
+        "finished": valid_ts(turn.get("finished_at")),
+        "start": min(step_marks) if step_marks else None,
         "end": max(ends) if ends else None,
         "calls": calls,
         "tools": tools,
