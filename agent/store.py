@@ -78,6 +78,7 @@ class Store:
     def __init__(self, path: Path):
         self.path = path
         self.lock = asyncio.Lock()
+        self._turn_timing_cache = {}
 
     async def open(self):
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -101,12 +102,14 @@ CREATE TABLE IF NOT EXISTS events(
  turn_id TEXT, sdk_id TEXT, type TEXT NOT NULL, data TEXT NOT NULL,
  UNIQUE(session_id,sdk_id));
 CREATE INDEX IF NOT EXISTS events_session ON events(session_id,seq);
+CREATE INDEX IF NOT EXISTS events_turn ON events(session_id,turn_id,type,seq);
 CREATE INDEX IF NOT EXISTS chat_sent_session ON events(session_id,seq) WHERE type='app.chat_sent';
 CREATE INDEX IF NOT EXISTS turns_session_recent ON turns(session_id,created_at DESC);
 CREATE INDEX IF NOT EXISTS pending_turns ON turns(session_id,status) WHERE status IN ('queued','running');
 CREATE TABLE IF NOT EXISTS approvals(
  id TEXT PRIMARY KEY, session_id TEXT NOT NULL, turn_id TEXT,
  request TEXT NOT NULL, status TEXT NOT NULL, created_at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS approvals_turn ON approvals(turn_id,created_at);
 CREATE TABLE IF NOT EXISTS link_preview_cache(
  url TEXT NOT NULL, scope TEXT NOT NULL, data TEXT NOT NULL, expires_at INTEGER NOT NULL,
  asset_id TEXT UNIQUE, mime TEXT, content BLOB,
@@ -369,6 +372,10 @@ CREATE TABLE IF NOT EXISTS sdk_files(
                 "DELETE FROM sessions WHERE id=?",
             ):
                 await db.execute(sql, (sid,))
+        for key in list(self._turn_timing_cache):
+            if key[0] == sid:
+                self._turn_timing_cache.pop(key)
+        self.__dict__.get("_timing_cache", {}).pop(sid, None)
 
     async def session(self, sid):
         row = await self.one("SELECT * FROM sessions WHERE id=?", (sid,))
@@ -516,7 +523,7 @@ CREATE TABLE IF NOT EXISTS sdk_files(
                 cursor = " AND (created_at<? OR (created_at=? AND id<?))"
                 args += [anchor[0]["created_at"], anchor[0]["created_at"], before]
             turns = await rows(
-                "SELECT id,kind,status,prompt,error,created_at,finished_at FROM turns "
+                "SELECT id,kind,status,prompt,created_at,finished_at FROM turns "
                 "WHERE session_id=?" + cursor + " ORDER BY created_at DESC, id DESC LIMIT ?",
                 (*args, limit + 1),
             )
@@ -534,34 +541,120 @@ CREATE TABLE IF NOT EXISTS sdk_files(
             ids = [t["id"] for t in turns]
             marks = ",".join("?" * len(ids))
             kinds = ",".join("?" * len(timing.TYPES))
-            events = await rows(
-                f"SELECT turn_id,sdk_id,type,data,ts FROM events WHERE session_id=? AND turn_id IN ({marks}) "
-                f"AND type IN ({kinds}) ORDER BY seq",
-                (sid, *ids, *timing.TYPES),
-            )
-            approvals = await rows(
-                f"SELECT turn_id,request,status,created_at,resolved_at FROM approvals WHERE turn_id IN ({marks}) ORDER BY created_at",
-                tuple(ids),
-            )
-            times = {}
-            if any(e["ts"] is None and e["sdk_id"] for e in events):
-                log = await rows(
-                    "SELECT content,mtime FROM sdk_files WHERE namespace=? AND path='/session-state/events.jsonl'",
+
+            # Watermark events & approvals per turn so settled turns reuse cached builds
+            # without fetching or json.loads-parsing historical event payloads on live polls.
+            ev_stats = {
+                r["turn_id"]: r
+                for r in await rows(
+                    f"SELECT turn_id, COUNT(*) AS n, MAX(seq) AS max_seq, "
+                    f"MAX(CASE WHEN ts IS NULL AND sdk_id IS NOT NULL THEN 1 ELSE 0 END) AS needs_log "
+                    f"FROM events WHERE session_id=? AND turn_id IN ({marks}) AND type IN ({kinds}) "
+                    f"GROUP BY turn_id",
+                    (sid, *ids, *timing.TYPES),
+                )
+            }
+            ap_stats = {
+                r["turn_id"]: r
+                for r in await rows(
+                    f"SELECT turn_id, COUNT(*) AS n, "
+                    f"MAX(COALESCE(resolved_at, created_at, 0)) AS rev, "
+                    f"SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END) AS pending "
+                    f"FROM approvals WHERE turn_id IN ({marks}) GROUP BY turn_id",
+                    tuple(ids),
+                )
+            }
+
+            log_meta = None
+            if any((ev_stats.get(tid) or {}).get("needs_log") for tid in ids):
+                meta_rows = await rows(
+                    "SELECT mtime, LENGTH(content) AS size FROM sdk_files "
+                    "WHERE namespace=? AND path='/session-state/events.jsonl'",
                     (sid,),
                 )
-                if log:
-                    times = self._transcript_times(sid, log[0]["mtime"], log[0]["content"])
-        grouped = {tid: [] for tid in ids}
+                if meta_rows:
+                    log_meta = (meta_rows[0]["mtime"], meta_rows[0]["size"])
+
+            turn_cache = self._turn_timing_cache
+            settled_states = {"done", "error", "cancelled", "interrupted"}
+            cached_built = {}
+            uncached_ids = []
+            sig_by_tid = {}
+
+            for t in turns:
+                tid = t["id"]
+                evs = ev_stats.get(tid) or {}
+                aps = ap_stats.get(tid) or {}
+                sig = (
+                    t["status"],
+                    t["kind"],
+                    t["number"],
+                    t.get("prompt"),
+                    t.get("created_at"),
+                    t.get("finished_at"),
+                    evs.get("n", 0),
+                    evs.get("max_seq", 0),
+                    aps.get("n", 0),
+                    aps.get("rev", 0),
+                    log_meta if evs.get("needs_log") else None,
+                )
+                sig_by_tid[tid] = sig
+                cache_entry = turn_cache.get((sid, tid))
+                if (
+                    t["status"] in settled_states
+                    and not aps.get("pending")
+                    and cache_entry is not None
+                    and cache_entry[0] == sig
+                ):
+                    cached_built[tid] = cache_entry[1]
+                else:
+                    uncached_ids.append(tid)
+
+            events, approvals, times = [], [], {}
+            if uncached_ids:
+                umarks = ",".join("?" * len(uncached_ids))
+                events = await rows(
+                    f"SELECT turn_id,sdk_id,type,data,ts FROM events WHERE session_id=? AND turn_id IN ({umarks}) "
+                    f"AND type IN ({kinds}) ORDER BY seq",
+                    (sid, *uncached_ids, *timing.TYPES),
+                )
+                approvals = await rows(
+                    f"SELECT turn_id,request,status,created_at,resolved_at FROM approvals WHERE turn_id IN ({umarks}) ORDER BY created_at",
+                    tuple(uncached_ids),
+                )
+                if any(e["ts"] is None and e["sdk_id"] for e in events):
+                    log = await rows(
+                        "SELECT content,mtime FROM sdk_files WHERE namespace=? AND path='/session-state/events.jsonl'",
+                        (sid,),
+                    )
+                    if log:
+                        times = self._transcript_times(sid, log[0]["mtime"], log[0]["content"])
+
+        grouped = {tid: [] for tid in uncached_ids}
         for event in events:
             event["data"] = json.loads(event["data"])
             grouped[event["turn_id"]].append(event)
-        gates = {tid: [] for tid in ids}
+        gates = {tid: [] for tid in uncached_ids}
         for approval in approvals:
             gates[approval["turn_id"]].append(approval)
-        return {
-            "turns": [timing.build_turn(t, grouped[t["id"]], gates[t["id"]], times) for t in turns],
-            "more": more,
-        }
+
+        out = []
+        for t in turns:
+            tid = t["id"]
+            if tid in cached_built:
+                out.append(cached_built[tid])
+                continue
+            built = timing.build_turn(t, grouped[tid], gates[tid], times)
+            aps = ap_stats.get(tid) or {}
+            if t["status"] in settled_states and not aps.get("pending"):
+                turn_cache[(sid, tid)] = (sig_by_tid[tid], built)
+                while len(turn_cache) > 512:
+                    turn_cache.pop(next(iter(turn_cache)))
+            else:
+                turn_cache.pop((sid, tid), None)
+            out.append(built)
+
+        return {"turns": out, "more": more}
 
     def _transcript_times(self, sid, mtime, content):
         # Parsing a large native log is the slow part; reuse it until the file changes.

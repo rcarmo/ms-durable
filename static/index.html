@@ -188,7 +188,7 @@ dialog ul{list-style:none;margin:0;padding:0;font-size:.88rem}dialog li{display:
 .tt-head{display:block;width:100%;text-align:start;padding:6px 10px;border-radius:6px 6px 0 0;background:var(--panel)}
 .tt-head .tt-prompt{display:flex;gap:6px;align-items:baseline;min-width:0;white-space:nowrap}.tt-caret{width:1em;color:var(--muted)}.tt-excerpt{min-width:0;overflow:hidden;text-overflow:ellipsis;color:var(--muted)}
 .tt-head .tt-meta{display:block;color:var(--muted);font-size:12px}
-.tt[data-collapsed] .tt-body{display:none}.tt[data-collapsed] .tt-head{border-radius:6px}
+.tt[data-collapsed]{content-visibility:auto;contain-intrinsic-size:auto 44px}.tt[data-collapsed] .tt-body{display:none}.tt[data-collapsed] .tt-head{border-radius:6px}
 .tt-body{display:grid;grid-template-columns:min(var(--tt-labels,230px),38%) minmax(0,1fr)}
 .tt-labels{border-inline-end:1px solid var(--border);font-size:12.5px}
 .tt-labels div{display:flex;align-items:center;gap:6px;height:26px;padding:0 8px;border-top:1px solid var(--border);white-space:nowrap}
@@ -1531,10 +1531,14 @@ $('stop').onclick = async () => {
   catch (e) { notice(e.message); } finally { controls(); }
 };
 // ---- Timing pane: per-turn Gantt of model calls, tools and approvals ----
-const timing = {open:false, ctx:null, turns:new Map(), order:[], more:false, loading:false, refresh:null, live:null, details:new Map(), seq:0};
+const timing = {open:false, ctx:null, turns:new Map(), sigs:new Map(), cards:new Map(), gaps:new Map(), overrides:new Map(), order:[], more:false, loading:false, refresh:null, live:null, seq:0};
+const tipData = new WeakMap();
+let activeTipEl = null, activeTipSeg = '', activeTipSize = {w:260, h:120};
+function setTip(el, detail) { tipData.set(el, detail); el.dataset.tip = '1'; return el; }
 const TIMING_TYPES = new Set(['assistant.turn_start','assistant.turn_end','assistant.usage','assistant.message','tool.execution_start','tool.execution_complete','app.approval','app.turn_started','app.turn_settled','app.turn_queued','session.compaction_start','session.compaction_complete','turn.updated',
   'app.instructions_loaded','app.instruction_discovered','app.context_read','session.skills_loaded','skill.invoked','skill.invoked_ref']);
 const ZOOMS = [6.25, 12.5, 25, 50, 100, 200];
+const MAX_SVG_WIDTH = 32768, MAX_TICKS = 64, AUTO_COLLAPSE_ABOVE = 4, KEEP_EXPANDED_RECENT = 3;
 let timingZoom = 50;
 try { const z = Number(localStorage.getItem('ms-durable.timing-zoom')); if (ZOOMS.includes(z)) timingZoom = z; } catch {}
 const SVGNS = 'http://www.w3.org/2000/svg';
@@ -1551,7 +1555,15 @@ function secs(n) {
   if (n < 3600) return Math.floor(n / 60) + ' min ' + Math.round(n % 60) + ' s';
   return Math.floor(n / 3600) + ' h ' + Math.round(n % 3600 / 60) + ' min';
 }
-function clock(t) { return Number.isFinite(t) ? new Date(t * 1000).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'}) : '—'; }
+function tickLabel(t, step) {
+  if (t === 0) return '+0 s';
+  if (step < 1) return '+' + t.toFixed(2).replace(/0$/, '') + ' s';
+  if (t < 3600 || step < 3600) return '+' + Math.round(t) + ' s';
+  if (t < 86400) { const h = Math.floor(t / 3600), m = Math.round((t % 3600) / 60); return m ? `+${h}h ${m}m` : `+${h}h`; }
+  const d = Math.floor(t / 86400), h = Math.round((t % 86400) / 3600); return h ? `+${d}d ${h}h` : `+${d}d`;
+}
+function timingTime(t) { return Number.isFinite(t) && t > 0 && t <= 8.64e12; }
+function clock(t) { return timingTime(t) ? new Date(t * 1000).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'}) : '—'; }
 function count(n) { return Number.isFinite(n) ? n.toLocaleString() : '—'; }
 function bytes(n) { return !Number.isFinite(n) ? '—' : n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(1) + ' MB'; }
 function setTimingOpen(open, returnFocus = false) {
@@ -1563,21 +1575,25 @@ function setTimingOpen(open, returnFocus = false) {
   if (open) { loadTiming(context, true); $('timing-scroll').focus({preventScroll:true}); }
   else {
     clearTimeout(timing.refresh); clearInterval(timing.live); timing.live = null;
-    timing.request?.abort(); if (returnFocus) $('timing-toggle').focus();
+    timing.request?.abort(); timing.seq++; timing.loading = false;
+    if (returnFocus) $('timing-toggle').focus();
     if (context?.followLatest) bottom();
   }
 }
 function resetTiming() {
   timing.request?.abort(); clearTimeout(timing.refresh); clearInterval(timing.live); timing.live = null;
-  timing.ctx = null; timing.turns.clear(); timing.order = []; timing.more = false; timing.details.clear();
+  timing.seq++; timing.loading = false;
+  timing.ctx = null; timing.turns.clear(); timing.sigs.clear(); timing.cards.clear(); timing.gaps.clear(); timing.overrides.clear(); timing.order = []; timing.more = false;
+  hideTip();
   $('timing-turns').replaceChildren(); $('timing-older').hidden = true; text($('timing-status'), '');
 }
 async function loadTiming(ctx, latest, before) {
   if (!ctx) return;
   if (timing.ctx !== ctx) { resetTiming(); timing.ctx = ctx; }
-  if (before && timing.loading) return;
+  if (timing.loading && (before || timing.loadingOlder)) return;
+  timing.request?.abort();
   const request = timing.request = new AbortController(), seq = ++timing.seq;
-  timing.loading = true;
+  timing.loading = true; timing.loadingOlder = Boolean(before);
   if (!timing.order.length) text($('timing-status'), 'Loading…');
   try {
     const q = before ? '?before=' + encodeURIComponent(before) + '&limit=20' : '?limit=20';
@@ -1585,11 +1601,18 @@ async function loadTiming(ctx, latest, before) {
     if (timing.ctx !== ctx || !timing.open || seq !== timing.seq) return;
     const scroll = $('timing-scroll'), stick = latest && (!timing.order.length || scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 40);
     const fromBottom = scroll.scrollHeight - scroll.scrollTop;
-    // Redraw only when something changed, so hovering is not interrupted by idle refreshes.
-    const changed = Boolean(before) || page.turns.some(t => JSON.stringify(timing.turns.get(t.id)) !== JSON.stringify(t)) || page.more !== timing.more && !timing.order.length;
-    for (const t of page.turns) timing.turns.set(t.id, t);
+    let changed = Boolean(before) || !timing.order.length;
+    for (const t of page.turns) {
+      const sig = JSON.stringify(t);
+      if (timing.sigs.get(t.id) !== sig) {
+        changed = true; timing.sigs.set(t.id, sig); timing.cards.delete(t.id); timing.turns.set(t.id, t);
+      }
+    }
     const ids = page.turns.map(t => t.id);
-    if (before) { timing.order = [...ids, ...timing.order.filter(id => !ids.includes(id))]; timing.more = page.more; }
+    if (before) {
+      const incoming = new Set(ids);
+      timing.order = [...ids, ...timing.order.filter(id => !incoming.has(id))]; timing.more = page.more;
+    }
     else {
       const known = new Set(timing.order);
       if (!timing.order.length) timing.more = page.more;
@@ -1611,15 +1634,41 @@ function scheduleTiming(ctx, delay = 600) {
   timing.refresh = setTimeout(() => loadTiming(ctx, true), delay);
 }
 function drawTiming() {
-  timing.details.clear();
-  const box = $('timing-turns'), collapsed = new Set([...box.querySelectorAll('.tt[data-collapsed]')].map(el => el.dataset.turn));
+  const box = $('timing-turns');
+  const total = timing.order.length, autoCutoff = total > AUTO_COLLAPSE_ABOVE ? total - KEEP_EXPANDED_RECENT : 0;
   const items = []; let previous = null;
-  for (const id of timing.order) {
-    const turn = timing.turns.get(id); if (!turn) continue;
-    if (previous && Number.isFinite(previous.end) && Number.isFinite(turn.start) && turn.start - previous.end > 1) { const gap = node('p', 'idle-gap', 'gap · ' + secs(turn.start - previous.end)); gap.dataset.tip = tip({type:'idle', from:previous, to:turn}); items.push(gap); }
-    items.push(drawTimingTurn(turn, collapsed.has(id))); previous = turn;
+  for (let idx = 0; idx < total; idx++) {
+    const id = timing.order[idx], turn = timing.turns.get(id); if (!turn) continue;
+    if (previous && Number.isFinite(previous.end) && previous.end > 0 && Number.isFinite(turn.start) && turn.start > 0 && turn.start - previous.end > 1) {
+      let gap = timing.gaps.get(id);
+      if (!gap || gap.from !== previous || gap.to !== turn) {
+        gap = {from:previous, to:turn, el:setTip(node('p', 'idle-gap', 'gap · ' + secs(turn.start - previous.end)), {type:'idle', from:previous, to:turn})};
+        timing.gaps.set(id, gap);
+      }
+      items.push(gap.el);
+    } else timing.gaps.delete(id);
+    const wantOpen = timing.overrides.has(id) ? timing.overrides.get(id) : idx >= autoCutoff;
+    const collapsed = !wantOpen;
+    const settled = DONE.has(turn.status), sig = timing.sigs.get(id), cached = timing.cards.get(id);
+    let el;
+    if (settled && cached && cached.sig === sig && cached.zoom === timingZoom && cached.collapsed === collapsed) {
+      el = cached.el;
+    } else {
+      el = drawTimingTurn(turn, collapsed);
+      if (settled) timing.cards.set(id, {sig, zoom:timingZoom, collapsed, el});
+      else timing.cards.delete(id);
+    }
+    items.push(el); previous = turn;
   }
-  box.replaceChildren(...items);
+  // Keep unchanged cards attached during a live refresh, including keyboard focus.
+  const keep = new Set(items);
+  for (const child of [...box.children]) if (!keep.has(child)) child.remove();
+  let next = box.firstChild;
+  for (const item of items) {
+    if (item === next) next = next.nextSibling;
+    else box.insertBefore(item, next);
+  }
+  if (activeTipEl && !activeTipEl.isConnected) hideTip();
   $('timing-older').hidden = !timing.more;
   text($('timing-scale'), (timingZoom >= 1 ? timingZoom : timingZoom.toFixed(2)) + ' px/s');
   text($('timing-status'), timing.order.length ? (timing.more ? '' : 'Start of session') : 'No turns yet.');
@@ -1628,7 +1677,7 @@ function drawTiming() {
 // answer is a point, never evidence of another half-second of waiting.
 function approvalBands(gates, now) {
   const bands = [];
-  for (const g of [...gates].sort((a,b) => a.requested-b.requested)) {
+  for (const g of gates.filter(g => timingTime(g.requested)).sort((a,b) => a.requested-b.requested)) {
     const t = g.requested, end = Number.isFinite(g.resolved) ? Math.max(t,g.resolved) : g.status === 'pending' ? Math.max(t,now) : null;
     let band = bands.at(-1);
     const nearbyUnknown = band && band.end == null && end == null && t-band.t < 0.5;
@@ -1650,16 +1699,34 @@ function activityLabel(a) {
     default: return 'Activity';
   }
 }
+function mergeIntervals(raw) {
+  if (raw.length <= 1) return raw.slice();
+  const sorted = [...raw].sort((a, b) => a[0] - b[0]), out = [];
+  for (const [l, h] of sorted) {
+    const last = out.at(-1);
+    if (last && l <= last[1] + 6) { if (h > last[1]) last[1] = h; }
+    else out.push([l, h]);
+  }
+  return out;
+}
+function fitBarText(room, value) {
+  if (!value || room < 32) return null;
+  // Use a conservative width per character; never query SVG text layout after paint.
+  const max = Math.floor((room - 8) / 11), chars = [...String(value)];
+  if (chars.length <= max) return value;
+  return room >= 64 ? chars.slice(0, max - 1).join('') + '…' : null;
+}
 function drawTimingTurn(turn, collapsed) {
-  const PX = timingZoom, RH = 26, HH = 24, PAD = 0.25;
   const now = Date.now() / 1000, live = !DONE.has(turn.status);
   const article = node('article', 'tt'); article.dataset.turn = turn.id;
   if (collapsed) article.dataset.collapsed = '';
   const head = node('button', 'tt-head'); head.type = 'button'; head.setAttribute('aria-expanded', String(!collapsed));
   const calls = turn.calls || [], tools = turn.tools || [], gates = turn.approvals || [];
-  const t0 = turn.start ?? turn.received, tEnd = live ? now : (turn.end ?? turn.finished ?? t0);
+  const t0 = timingTime(turn.start) ? turn.start : timingTime(turn.received) ? turn.received : null;
+  const rawEnd = live ? now : timingTime(turn.end) ? turn.end : turn.finished;
+  const tEnd = t0 !== null && timingTime(rawEnd) ? Math.max(t0, rawEnd) : t0;
   const meta = [clock(t0), STATES[turn.status] || (turn.status === 'done' ? 'Done' : turn.status)];
-  if (Number.isFinite(t0) && Number.isFinite(tEnd)) meta.push(secs(tEnd - t0));
+  if (t0 !== null && Number.isFinite(tEnd)) meta.push(secs(tEnd - t0));
   meta.push(calls.length + ' model call' + (calls.length === 1 ? '' : 's'), tools.length + ' tool' + (tools.length === 1 ? '' : 's'));
   if (gates.length) meta.push(gates.length + ' approval' + (gates.length === 1 ? '' : 's'));
   const name = (turn.number ? 'Turn ' + turn.number : 'Turn') + (turn.kind === 'compact' ? ' · compaction' : '');
@@ -1668,72 +1735,143 @@ function drawTimingTurn(turn, collapsed) {
   title.append(caret, node('strong', '', name));
   if (turn.kind !== 'compact' && turn.prompt) title.append(node('span', 'tt-excerpt', turn.prompt));
   head.append(title, node('span', 'tt-meta', meta.join(' · ')));
-  const breaks = approvalBands(gates,now);
-  head.dataset.tip = tip({type:'turn', turn, t0, tEnd, live, breaks});
-  head.onclick = () => { const c = article.toggleAttribute('data-collapsed'); head.setAttribute('aria-expanded', String(!c)); text(caret, c ? '▸' : '▾'); };
+  const baseBreaks = approvalBands(gates, now);
+  setTip(head, {type:'turn', turn, t0, tEnd, live, breaks:baseBreaks});
+  let bodyBuilt = false;
+  head.onclick = () => {
+    const c = article.toggleAttribute('data-collapsed');
+    timing.overrides.set(turn.id, !c);
+    const cached = timing.cards.get(turn.id);
+    if (cached) cached.collapsed = c;
+    head.setAttribute('aria-expanded', String(!c));
+    text(caret, c ? '▸' : '▾');
+    if (!c && !bodyBuilt) { bodyBuilt = true; article.append(drawTimingBody(turn, {now, live, t0, tEnd, baseBreaks})); }
+  };
   article.append(head);
-  if (!Number.isFinite(t0)) { article.append(node('p', 'tt-note', 'No timing was recorded for this turn.')); return article; }
-
-  // Rows: each model call followed by the tools it requested; compactions at the end.
-  const rows = [];
-  for (const call of calls) {
-    rows.push({kind:'call', call});
-    for (const tool of tools.filter(x => x.call === call.index)) rows.push({kind:'tool', tool});
+  if (!collapsed) { bodyBuilt = true; article.append(drawTimingBody(turn, {now, live, t0, tEnd, baseBreaks})); }
+  return article;
+}
+function drawTimingBody(turn, {now, live, t0, tEnd, baseBreaks}) {
+  const RH = 26, HH = 24, PAD = 0.25;
+  const calls = turn.calls || [], tools = turn.tools || [];
+  if (t0 === null) {
+    const body = node('div', 'tt-body');
+    body.append(node('p', 'tt-note', 'No timing was recorded for this turn.'));
+    return body;
   }
-  for (const tool of tools.filter(x => !calls.some(c => c.index === x.call))) rows.push({kind:'tool', tool});
+  // Clone band entries before mutating `.w` / `.x` so lazy expand never mutates shared state.
+  const breaks = baseBreaks.map(b => ({...b}));
+  const validCallIndices = new Set(calls.map(c => c.index));
+  const toolsByCall = new Map(), orphanTools = [];
+  for (const tool of tools) {
+    if (validCallIndices.has(tool.call)) {
+      let bucket = toolsByCall.get(tool.call);
+      if (!bucket) { bucket = []; toolsByCall.set(tool.call, bucket); }
+      bucket.push(tool);
+    } else orphanTools.push(tool);
+  }
+  // Rows: each model call followed by the tools it requested; compactions at the end.
+  const rows = [], callRowMap = new Map();
+  for (const call of calls) {
+    const cr = {kind:'call', call};
+    callRowMap.set(call.index, cr);
+    rows.push(cr);
+    for (const tool of toolsByCall.get(call.index) || []) rows.push({kind:'tool', tool});
+  }
+  for (const tool of orphanTools) rows.push({kind:'tool', tool});
   for (const c of turn.compactions || []) rows.push({kind:'compact', compact:c});
   for (const activity of turn.activity || []) rows.push({kind:'activity', activity});
   const end = (x,start) => Number.isFinite(x) ? x : (live ? now : start);
 
+  const BREAK = 30;
+  for (const k of breaks) k.w = k.wait == null ? BREAK : Math.min(120, BREAK + 14 * Math.log2(Math.max(1, k.wait)));
+  const a = Math.min(t0 - Math.max(PAD, 12 / timingZoom), breaks[0]?.t ?? Infinity);
+  const axisEnd = Math.max(tEnd + PAD, breaks.at(-1)?.end ?? breaks.at(-1)?.t ?? 0);
+  let last = a, activeSpan = 0, bandWidth = 0;
+  for (const k of breaks) {
+    activeSpan += k.t - last;
+    bandWidth += k.w;
+    last = k.end ?? k.t;
+  }
+  activeSpan += axisEnd - last;
+  const budget = MAX_SVG_WIDTH - 18;
+  const crowded = activeSpan * timingZoom + bandWidth > budget;
+  // Shrink elapsed time first. Only shrink the bands if they consume most of the budget.
+  const bandScale = crowded ? Math.min(1, budget * .75 / bandWidth) : 1;
+  const PX = crowded ? Math.min(timingZoom, (budget - bandScale * bandWidth) / activeSpan) : timingZoom;
+  let right = 0;
+  last = a;
+  for (const k of breaks) {
+    k.x = right + (k.t - last) * PX;
+    k.w *= bandScale;
+    right = k.x + k.w;
+    last = k.end ?? k.t;
+  }
+  // Locate the previous band by time; its right edge already includes all earlier waits.
+  const X = t => {
+    let lo = 0, hi = breaks.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (breaks[mid].t < t) lo = mid + 1; else hi = mid;
+    }
+    const k = breaks[lo - 1];
+    if (!k) return (t - a) * PX;
+    if (k.wait > 0 && t < k.end) return k.x + (t - k.t) / k.wait * k.w;
+    return k.x + k.w + (t - (k.end ?? k.t)) * PX;
+  };
+  const W = Math.min(MAX_SVG_WIDTH, Math.ceil(right + (axisEnd - last) * PX) + 18), H = HH + rows.length * RH;
+
   // Keep the band at the recorded request. A tiny pre-permission tool start is not a
   // separate execution bar. Keep earlier work visible if a tool asks again later.
-  const BREAK = 30, shown = new Map();
+  const shown = new Map();
   for (const k of breaks) {
     const ids = new Set(k.items.map(g => g.index));
     const gated = tools.filter(x => (x.approvals || []).some(i => ids.has(i)));
     for (const x of gated) {
       const own = k.items.find(g => x.approvals.includes(g.index));
-      if (!shown.has(x) && (own.requested-x.start)*PX <= 3) {
+      if (!shown.has(x) && (own.requested-x.start)*timingZoom <= 3) {
         const answer = own.resolved ?? (own.status === 'pending' ? now : own.requested);
         shown.set(x,Math.max(x.start,answer+(k.wait == null ? 1e-6 : 0)));
       }
     }
-    k.w = k.wait == null ? BREAK : Math.min(120, BREAK + 14 * Math.log2(Math.max(1, k.wait)));
   }
-  const a = t0 - Math.max(PAD, 12 / PX);
-  const shift = t => breaks.filter(k => k.t > a && k.t < t).reduce((n, k) => { const w = k.wait ?? 0; return n + (t >= k.t + w ? k.w - w * PX : (w ? (t - k.t) / w * k.w : 0) - (t - k.t) * PX); }, 0);
-  const X = t => (t - a) * PX + shift(t);
-  for (const k of breaks) k.x = X(k.t);
-  const W = Math.ceil(Math.max(X(tEnd + PAD), ...breaks.map(k => k.x + k.w))) + 18, H = HH + rows.length * RH;
   const svg = sv('svg', {class:'timing', width:W, height:H, viewBox:`0 0 ${W} ${H}`, role:'group', 'aria-label':'Timing chart'});
   const defs = sv('defs'), id = 'arw-' + turn.id.replace(/[^a-z0-9]/gi, '');
   defs.append(sv('marker', {id, viewBox:'0 0 6 6', refX:6, refY:3, markerWidth:6, markerHeight:6, orient:'auto'}));
   defs.lastChild.append(sv('path', {d:'M0,0L6,3L0,6z', class:'arh'}));
   svg.append(defs);
-  // Ticks: choose a step that keeps labels apart.
-  const span = tEnd - t0, step = [0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600].find(s => s * PX >= 60) || 3600;
+  // Ticks: choose a step that keeps labels apart AND caps total DOM ticks at MAX_TICKS.
+  const span = Math.max(0, tEnd - t0), minStep = Math.max(60 / PX, span / (MAX_TICKS - 1));
+  const step = [0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600, 7200, 14400, 28800, 86400].find(s => s >= minStep) || Math.ceil(minStep / 86400) * 86400;
   let lastTick = -Infinity;
-  for (let t = 0; t <= span + PAD; t += step) {
-    const x = X(t0 + t); if (x - lastTick < 45) continue; lastTick = x; svg.append(sv('line', {x1:x, x2:x, y1:0, y2:H, class:'grid'}), sv('text', {x:x + 3, y:15, class:'tick'}, '+' + (step < 1 ? t.toFixed(2).replace(/0$/, '') : Math.round(t)) + ' s'));
+  for (let i = 0; i < MAX_TICKS; i++) {
+    const t = i * step;
+    if (t > span + PAD) break;
+    const x = X(t0 + t);
+    if (x > W - 12) break;
+    if (x - lastTick < 45) continue;
+    lastTick = x;
+    svg.append(sv('line', {x1:x, x2:x, y1:0, y2:H, class:'grid'}), sv('text', {x:x + 3, y:15, class:'tick'}, tickLabel(t, step)));
   }
-  rows.forEach((r, i) => { r.y = HH + i * RH; svg.append(sv('line', {x1:0, x2:W, y1:r.y, y2:r.y, class:'row'})); });
+  rows.forEach((r, i) => { r.idx = i; r.y = HH + i * RH; svg.append(sv('line', {x1:0, x2:W, y1:r.y, y2:r.y, class:'row'})); });
   const mid = r => r.y + RH / 2, bandLabels = sv('g');
   // Approval bands sit behind arrows and bars and only cover this turn's rows.
   for (const k of breaks) {
-    const x = k.x, y0 = HH, y1 = H, step = 8, amp = 4; let left = `M${x},${y0}`, right = '';
-    for (let y = y0, j = 0; y < y1; y += step, j++) left += `L${x + (j % 2 ? amp : 0)},${Math.min(y1, y + step)}`;
-    for (let y = y1, j = 0; y > y0; y -= step, j++) right += `L${x + k.w - (j % 2 ? amp : 0)},${Math.max(y0, y - step)}`;
-    const g = sv('g', {class:'bar', tabindex:0, 'data-tip':tip({type:'approval', band:k, t0})});
+    const x = k.x, y0 = HH, y1 = H, bStep = Math.max(8, Math.ceil((y1 - y0) / 160)), amp = Math.min(4, k.w / 3);
+    let left = `M${x},${y0}`, right = '';
+    for (let y = y0, j = 0; y < y1; y += bStep, j++) left += `L${x + (j % 2 ? amp : 0)},${Math.min(y1, y + bStep)}`;
+    for (let y = y1, j = 0; y > y0; y -= bStep, j++) right += `L${x + k.w - (j % 2 ? amp : 0)},${Math.max(y0, y - bStep)}`;
+    const g = setTip(sv('g', {class:'bar', tabindex:0}), {type:'approval', band:k, t0});
     g.append(sv('path', {d:`${left}L${x + k.w},${y1}${right}Z`, class:'brk'})); bandLabels.append(sv('text', {transform:`translate(${x + k.w / 2 + 4},${(y0 + y1) / 2}) rotate(-90)`, class:'brkt'}, 'approvals' + (k.wait == null ? '' : ' · ' + secs(k.wait))));
     svg.append(g);
   }
   const deps = sv('g'), bars = sv('g'), links = [];
-  const callRow = n => rows.find(r => r.kind === 'call' && r.call.index === n);
   // Use only painted intervals for labels and ports. A masked rectangle's bounding box would
   // include invisible space. Split at band edges before drawing, not after attaching the arrows.
   const paint = (g, r, x, right, cls, seg) => {
     if (!(right > x)) return;
     const draw = (l, h) => {
+      l = Math.max(0, l); h = Math.min(W, h);
       if (!(h > l)) return;
       (r.parts ||= []).push([l,h]);
       g.append(sv('rect', {x:l, y:r.y + 5, width:h-l, height:RH-10, rx:2, class:cls, 'data-seg':seg}));
@@ -1741,8 +1879,7 @@ function drawTimingTurn(turn, collapsed) {
     for (const k of breaks) {
       if (k.x >= right) break;
       if (k.wait > 0) {
-        // The shared band is only an axis transform. Cut out this row's own
-        // recorded waits, never another tool's wait (even in the same band).
+        // Cut out only this tool's own waits, even when it shares the approval band.
         for (const g of k.items) {
           if (!r.tool?.approvals?.includes(g.index)) continue;
           const until = g.resolved ?? (g.status === 'pending' ? now : g.requested);
@@ -1760,30 +1897,44 @@ function drawTimingTurn(turn, collapsed) {
     const runs = [];
     for (const [a,b] of r.parts) { const last = runs.at(-1); if (last && last[1] === a) last[1] = b; else runs.push([a,b]); }
     const [a,b] = runs.reduce((best,p) => p[1]-p[0] > best[1]-best[0] ? p : best);
-    g.append(sv('text', {x:a+4, y:r.y+17, class:'in','data-room':b-a},value));
+    const fitted = fitBarText(b - a, value);
+    if (fitted) g.append(sv('text', {x:a+4, y:r.y+17, class:'in'}, fitted));
   };
   const arrow = (from,to,detail) => {
     if (!from.parts?.length || !to.parts?.length) return;
     const x1 = from.parts.at(-1)[1], x2 = to.parts[0][0], y1 = mid(from), y2 = mid(to), stub = 7;
-    // Cross intermediate rows in clear space. Share a trunk for coincident ports rather than
-    // drawing an apparent join in the middle of an unrelated bar.
-    const obstacles = rows.filter(r => mid(r)>y1 && mid(r)<y2).flatMap(r => r.parts || []);
-    const into = x2-stub-2; // Two extra pixels of straight approach; the tip stays at x2.
-    const candidates = [x1+stub,into,...obstacles.flatMap(([l,h]) => [l-stub,h+stub])];
-    const clear = candidates.filter(x => x>=1 && x<W && obstacles.every(([l,h]) => x<=l-3 || x>=h+3));
-    const trunk = clear.sort((a,b) => Math.abs(a-x1-stub)+Math.abs(a-into)-Math.abs(b-x1-stub)-Math.abs(b-into))[0] ?? x1+stub;
-    const out = x1+stub, lane1 = y1+RH/2-2, lane2 = y2-RH/2+2;
+    const lo = Math.min(from.idx, to.idx), hi = Math.max(from.idx, to.idx);
+    const rawObs = [];
+    for (let ri = lo + 1; ri < hi; ri++) for (const part of rows[ri].parts || []) rawObs.push(part);
+    const obstacles = mergeIntervals(rawObs);
+    const into = x2-stub-2; // Keep a straight approach for the arrowhead.
+    const out = x1+stub;
+    let trunk = out, best = Infinity;
+    const consider = x => {
+      if (x < 1 || x >= W) return;
+      let lo = 0, hi = obstacles.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (obstacles[mid][1] + 3 <= x) lo = mid + 1; else hi = mid;
+      }
+      if (lo < obstacles.length && x > obstacles[lo][0] - 3) return;
+      const cost = Math.abs(x-out) + Math.abs(x-into);
+      if (cost < best) { best = cost; trunk = x; }
+    };
+    consider(out); consider(into);
+    for (const [l,h] of obstacles) { consider(l-stub); consider(h+stub); }
+    const dir = y2 >= y1 ? 1 : -1, lane1 = y1 + dir * (RH/2-2), lane2 = y2 - dir * (RH/2-2);
     const d = `M${x1},${y1}H${out}V${lane1}H${trunk}V${lane2}H${into}V${y2}H${x2}`;
-    const g = sv('g',{class:'link','data-tip':tip(detail)});
+    const g = setTip(sv('g',{class:'link'}), detail);
     g.append(sv('path',{d,class:'dephit'}),sv('path',{d,class:'dep','marker-end':`url(#${id})`})); deps.append(g);
   };
   const labels = node('div', 'tt-labels'); labels.append(node('div', '', 'Elapsed from ' + clock(t0)));
   for (const r of rows) {
-    const by = r.y + 5, bh = RH - 10, line = node('div', r.kind);
+    const line = node('div', r.kind);
     if (r.kind === 'call') {
-      const c = r.call, u = c.usage || {}, q = c.request;
+      const c = r.call, u = c.usage || {}, q = c.request, d = {type:'call', call:c, turn, t0};
       line.append(node('span', 'name', 'Model call ' + c.index), node('span', 'sub', u.initiator === 'user' ? 'prompt' : ''), node('span', 'dur', q ? secs(q.end - q.start) : live && !Number.isFinite(c.end) ? 'running' : '—'));
-      const g = sv('g', {class:'bar', tabindex:0, 'data-tip':tip({type:'call', call:c, turn, t0})}); line.dataset.tip = g.dataset.tip;
+      const g = setTip(sv('g', {class:'bar', tabindex:0}), d); setTip(line, d);
       if (q) {
         const x = X(q.start), right = Math.max(x+2,X(q.end));
         if (Number.isFinite(q.first_token) && q.first_token >= q.start && q.first_token <= q.end) {
@@ -1796,39 +1947,35 @@ function drawTimingTurn(turn, collapsed) {
       }
       bars.append(g);
     } else if (r.kind === 'tool') {
-      // Keep reported timestamps for tooltips; attach connectors to the visible pieces.
       const t = r.tool, e = end(t.end,t.start), failed = t.success === false, s0 = Math.min(Math.max(t.start, shown.get(t) ?? t.start), e);
       line.append(node('span', 'name', t.name), node('span', 'dur', Number.isFinite(t.end) ? secs(t.end - t.start) : live ? 'running' : '—'));
       if (Number.isFinite(t.start)) {
-        const g = sv('g', {class:'bar', tabindex:0, 'data-tip':tip({type:'tool', tool:t, t0, calls})}); line.dataset.tip = g.dataset.tip;
+        const d = {type:'tool', tool:t, t0, calls};
+        const g = setTip(sv('g', {class:'bar', tabindex:0}), d); setTip(line, d);
         let x = X(s0), right = X(e), ceiling = Infinity;
-        // An unknown wait is an inserted gap, not elapsed execution. If the tool
-        // straddles it by only a few pixels, keep the visible mark on the finish
-        // side. Never widen a tool that finished before the gap across its edge.
+        // Do not widen a tool that finished before an unknown wait across its edge.
         for (const k of breaks) {
           if (e <= k.t) { ceiling = k.x; break; }
           if (k.wait == null && s0 <= k.t && k.x-x <= 3) x = Math.max(x,k.x+k.w);
         }
-        // Inside a measured band the completion timestamp is known. Keep the
-        // right edge there, including for a sub-pixel success or failure.
+        // Keep the known completion edge inside a measured wait, even for a sub-pixel bar.
         const inside = breaks.find(k => k.wait > 0 && e > k.t && e <= k.t+k.wait);
         if (inside) x = Math.max(s0 >= inside.t ? inside.x : 0, Math.min(x,right-3));
         else { right = Math.min(ceiling,Math.max(x+3,right)); x = Math.min(x,right-3); }
         const visibleFrom = shown.get(t) ?? -Infinity;
         if (e > visibleFrom || (e === visibleFrom && Number.isFinite(t.end))) paint(g,r,x,right,'tool' + (failed ? ' fail' : '') + (Number.isFinite(t.end) ? '' : ' live'));
         label(g,r,t.name); bars.append(g);
-        const from = callRow(t.call), back = callRow(t.returns_to);
+        const from = callRowMap.get(t.call), back = callRowMap.get(t.returns_to);
         if (from && Number.isFinite(t.requested)) links.push([from,r,{type:'request',tool:t,call:from.call,t0}]);
         if (back && Number.isFinite(t.end)) links.push([r,back,{type:'return',tool:t,call:back.call,t0}]);
       }
     } else if (r.kind === 'activity') {
-      const a = r.activity, measured = Number.isFinite(a.duration_ms);
+      const a = r.activity, measured = Number.isFinite(a.duration_ms), d = {type:'activity', activity:a, t0};
       line.append(node('span', 'name', activityLabel(a)), node('span', 'dur', measured ? secs(a.duration_ms / 1000) : '—'));
-      const detail = tip({type:'activity', activity:a, t0});
-      line.dataset.tip = detail;
+      setTip(line, d);
       if (Number.isFinite(a.at)) {
         const x = X(a.at), y = mid(r);
-        const g = sv('g', {class:'bar', tabindex:0, 'aria-label':activityLabel(a), 'data-tip':detail});
+        const g = setTip(sv('g', {class:'bar', tabindex:0, 'aria-label':activityLabel(a)}), d);
         if (measured) paint(g,r,X(a.at - a.duration_ms / 1000),x,'compact');
         g.append(sv('path', {d:`M${x},${y-4}l4,4l-4,4l-4,-4z`, class:'compact'}));
         bars.append(g);
@@ -1836,9 +1983,9 @@ function drawTimingTurn(turn, collapsed) {
         line.tabIndex = 0;
       }
     } else {
-      const c = r.compact, e = end(c.end,c.start);
+      const c = r.compact, e = end(c.end,c.start), d = {type:'compact', compact:c, t0};
       line.append(node('span', 'name', 'Compaction'), node('span', 'dur', Number.isFinite(c.end) ? secs(c.end - c.start) : 'running'));
-      if (Number.isFinite(c.start)) { const g = sv('g', {class:'bar', tabindex:0, 'data-tip':tip({type:'compact', compact:c, t0})}); line.dataset.tip = g.dataset.tip; const x = X(c.start); paint(g,r,x,Math.max(x+3,X(e)),'compact'); bars.append(g); }
+      if (Number.isFinite(c.start)) { const g = setTip(sv('g', {class:'bar', tabindex:0}), d); setTip(line, d); const x = X(c.start); paint(g,r,x,Math.max(x+3,X(e)),'compact'); bars.append(g); }
     }
     labels.append(line);
   }
@@ -1846,14 +1993,10 @@ function drawTimingTurn(turn, collapsed) {
   svg.append(deps, bars, bandLabels);
   const chart = node('div', 'tt-chart'); chart.append(svg);
   const body = node('div', 'tt-body'); body.append(labels, chart);
+  if (crowded) body.append(node('p', 'tt-note', 'Time axis compressed to fit this turn.'));
   for (const note of turn.notes || []) body.append(node('p', 'tt-note', note));
-  article.append(body);
-  return article;
+  return body;
 }
-function fitTimingLabels(root = $('timing-turns')) {
-  for (const t of root.querySelectorAll('text.in')) if (t.getComputedTextLength() + 8 > Number(t.dataset.room)) t.remove();
-}
-function tip(detail) { const key = String(timing.details.size + 1); timing.details.set(key, detail); return key; }
 function tipRows(rows) {
   const dl = node('dl');
   for (const [k, v] of rows) if (v !== undefined && v !== null && v !== '' && v !== '—') dl.append(node('dt', '', k), node('dd', '', String(v)));
@@ -1862,7 +2005,7 @@ function tipRows(rows) {
 function sum(values) { const v = values.filter(Number.isFinite); return v.length ? v.reduce((a, b) => a + b, 0) : null; }
 function pct(part, whole) { return Number.isFinite(part) && whole > 0 ? Math.round(part / whole * 100) + '%' : null; }
 function tipContent(d, seg) {
-  const box = document.createDocumentFragment(), at = t => Number.isFinite(t) ? clock(t) + ' (+' + secs(t - d.t0) + ')' : '—';
+  const box = document.createDocumentFragment(), at = t => timingTime(t) ? clock(t) + (timingTime(d.t0) ? ' (+' + secs(t - d.t0) + ')' : '') : '—';
   if (d.type === 'turn') {
     const t = d.turn, calls = t.calls || [], tools = t.tools || [], use = calls.map(c => c.usage || {}), tok = k => sum(use.map(u => u.tokens?.[k]));
     const models = [...new Set(use.map(u => u.model_name).filter(Boolean))], input = tok('input');
@@ -1875,7 +2018,7 @@ function tipContent(d, seg) {
       ['First activity', Number.isFinite(d.t0) ? clock(d.t0) : null],
       ['Last activity', Number.isFinite(t.end) ? at(t.end) : null],
       ['Finished', Number.isFinite(t.finished) ? clock(t.finished) : null],
-      ['Elapsed', Number.isFinite(d.tEnd - d.t0) ? secs(d.tEnd - d.t0) : null],
+      ['Elapsed', timingTime(d.t0) ? secs(d.tEnd - d.t0) : null],
       ['Models', models.join(', ')],
       ['Model requests', calls.length + (sum(use.map(u => u.duration_ms)) != null ? ' · ' + secs(sum(use.map(u => u.duration_ms)) / 1000) + ' total' : '')],
       ['Tools', tools.length ? tools.length + ' · ' + secs(sum(done.map(x => x.end - x.start)) || 0) + ' summed' + (tools.some(x => x.success === false) ? ' · ' + tools.filter(x => x.success === false).length + ' failed' : '') : null],
@@ -1961,15 +2104,25 @@ function tipContent(d, seg) {
   }
   return box;
 }
-function showTip(target, x, y, seg) {
-  const d = timing.details.get(target.dataset.tip); if (!d) return;
-  const el = $('timing-tip'); el.replaceChildren(tipContent(d, seg)); el.hidden = false;
-  const r = el.getBoundingClientRect();
-  el.style.left = Math.max(8, Math.min(x + 14, innerWidth - r.width - 8)) + 'px';
-  el.style.top = (y + 16 + r.height > innerHeight - 8 ? Math.max(8, y - r.height - 12) : y + 16) + 'px';
+function showTip(target, x, y, seg = '') {
+  const d = tipData.get(target); if (!d) return;
+  const el = $('timing-tip');
+  if (el.hidden || activeTipEl !== target || activeTipSeg !== seg) {
+    el.replaceChildren(tipContent(d, seg));
+    el.hidden = false;
+    const r = el.getBoundingClientRect();
+    activeTipSize = {w: r.width, h: r.height};
+    activeTipEl = target;
+    activeTipSeg = seg;
+  }
+  el.style.left = Math.max(8, Math.min(x + 14, innerWidth - activeTipSize.w - 8)) + 'px';
+  el.style.top = (y + 16 + activeTipSize.h > innerHeight - 8 ? Math.max(8, y - activeTipSize.h - 12) : y + 16) + 'px';
 }
-function hideTip() { $('timing-tip').hidden = true; }
-$('timing-turns').addEventListener('pointermove', e => { const t = e.target.closest?.('[data-tip]'); if (t) showTip(t, e.clientX, e.clientY, e.target.dataset?.seg); else hideTip(); });
+function hideTip() {
+  const el = $('timing-tip');
+  if (!el.hidden) { el.hidden = true; activeTipEl = null; activeTipSeg = ''; }
+}
+$('timing-turns').addEventListener('pointermove', e => { const t = e.target.closest?.('[data-tip]'); if (t) showTip(t, e.clientX, e.clientY, e.target.dataset?.seg || ''); else hideTip(); });
 $('timing-turns').addEventListener('pointerleave', hideTip);
 $('timing-turns').addEventListener('focusin', e => { const t = e.target.closest?.('[data-tip]'); if (t) { const r = t.getBoundingClientRect(); showTip(t, r.left, r.bottom); } });
 $('timing-turns').addEventListener('focusout', hideTip);
@@ -1981,11 +2134,10 @@ function zoomTiming(dir) {
   const i = Math.max(0, Math.min(ZOOMS.length - 1, ZOOMS.indexOf(timingZoom) + dir));
   if (ZOOMS[i] === timingZoom) return;
   timingZoom = ZOOMS[i]; try { localStorage.setItem('ms-durable.timing-zoom', String(timingZoom)); } catch {}
-  drawTiming(); fitTimingLabels();
+  drawTiming();
 }
 $('timing-zoom-in').onclick = () => zoomTiming(1);
 $('timing-zoom-out').onclick = () => zoomTiming(-1);
-new MutationObserver(() => fitTimingLabels()).observe($('timing-turns'), {childList:true});
 if (matchMedia('(pointer:fine)').matches) $('prompt').placeholder = 'Message · Shift+Enter for a new line';
 window.addEventListener('pagehide', () => { bootController?.abort(); detach(); });
 window.addEventListener('pageshow', event => { if (event.persisted) connect(); });
