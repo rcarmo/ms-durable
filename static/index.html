@@ -1145,7 +1145,7 @@ function scheduleSnapshot(ctx) {
   }, 500);
 }
 async function stream(ctx) {
-  const signal = ctx.controller.signal; let backoff = 1000;
+  const signal = ctx.controller.signal; let backoff = 1000, reconnecting = false;
   while (!signal.aborted) {
     try {
       // Reconcile after a disconnect, including turns whose final event was missed.
@@ -1153,6 +1153,8 @@ async function stream(ctx) {
       const r = await api('/api/sessions/' + encodeURIComponent(ctx.id) + '/events?after=' + ctx.after, {signal});
       if (!r.body) throw new Error('Streaming is not supported by this browser.');
       status('Live', 'live'); notice();
+      if (reconnecting) scheduleTiming(ctx);
+      reconnecting = false;
       const reader = r.body.getReader(), decoder = new TextDecoder();
       let line = '', dataLines = [], previousCR = false;
       function consumeLine() {
@@ -1182,7 +1184,7 @@ async function stream(ctx) {
       if (!signal.aborted) throw new Error('Live connection closed.');
     } catch (e) {
       if (signal.aborted) return;
-      status('Reconnecting…', 'wait');
+      status('Reconnecting…', 'wait'); reconnecting = true;
       if (backoff >= 4000) notice(e.message + ' Retrying automatically.');
       await pause(backoff, signal); backoff = Math.min(backoff * 2, 15000);
     }
@@ -1531,14 +1533,15 @@ $('stop').onclick = async () => {
   catch (e) { notice(e.message); } finally { controls(); }
 };
 // ---- Timing pane: per-turn Gantt of model calls, tools and approvals ----
-const timing = {open:false, ctx:null, turns:new Map(), sigs:new Map(), cards:new Map(), gaps:new Map(), overrides:new Map(), order:[], more:false, loading:false, refresh:null, live:null, seq:0};
+const timing = {open:false, ctx:null, turns:new Map(), sigs:new Map(), cards:new Map(), gaps:new Map(), overrides:new Map(), order:[], more:false, loading:false, refresh:null, refreshDue:Infinity, refreshPending:false, live:null, liveIds:[], seq:0};
 const tipData = new WeakMap();
 let activeTipEl = null, activeTipSeg = '', activeTipSize = {w:260, h:120};
 function setTip(el, detail) { tipData.set(el, detail); el.dataset.tip = '1'; return el; }
-const TIMING_TYPES = new Set(['assistant.turn_start','assistant.turn_end','assistant.usage','assistant.message','tool.execution_start','tool.execution_complete','app.approval','app.turn_started','app.turn_settled','app.turn_queued','session.compaction_start','session.compaction_complete','turn.updated',
+const TIMING_TYPES = new Set(['user.message','assistant.turn_start','assistant.turn_end','assistant.usage','assistant.message','tool.execution_start','tool.execution_complete','app.approval','app.turn_started','app.turn_settled','app.turn_queued','session.compaction_start','session.compaction_complete','turn.updated',
   'app.instructions_loaded','app.instruction_discovered','app.context_read','session.skills_loaded','skill.invoked','skill.invoked_ref']);
 const ZOOMS = [6.25, 12.5, 25, 50, 100, 200];
 const MAX_SVG_WIDTH = 32768, MAX_TICKS = 64, AUTO_COLLAPSE_ABOVE = 4, KEEP_EXPANDED_RECENT = 3;
+const TIMING_STRUCTURE_MS = 180, TIMING_CLOCK_MS = 1000;
 let timingZoom = 50;
 try { const z = Number(localStorage.getItem('ms-durable.timing-zoom')); if (ZOOMS.includes(z)) timingZoom = z; } catch {}
 const SVGNS = 'http://www.w3.org/2000/svg';
@@ -1566,6 +1569,11 @@ function timingTime(t) { return Number.isFinite(t) && t > 0 && t <= 8.64e12; }
 function clock(t) { return timingTime(t) ? new Date(t * 1000).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'}) : '—'; }
 function count(n) { return Number.isFinite(n) ? n.toLocaleString() : '—'; }
 function bytes(n) { return !Number.isFinite(n) ? '—' : n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(1) + ' MB'; }
+function stopTimingWork() {
+  clearTimeout(timing.refresh); clearInterval(timing.live);
+  timing.refresh = timing.live = null; timing.refreshDue = Infinity; timing.refreshPending = false; timing.liveIds = [];
+  timing.request?.abort(); timing.seq++; timing.loading = false;
+}
 function setTimingOpen(open, returnFocus = false) {
   if (open && !context) return;
   timing.open = open;
@@ -1574,26 +1582,26 @@ function setTimingOpen(open, returnFocus = false) {
   hideTip();
   if (open) { loadTiming(context, true); $('timing-scroll').focus({preventScroll:true}); }
   else {
-    clearTimeout(timing.refresh); clearInterval(timing.live); timing.live = null;
-    timing.request?.abort(); timing.seq++; timing.loading = false;
+    stopTimingWork();
     if (returnFocus) $('timing-toggle').focus();
     if (context?.followLatest) bottom();
   }
 }
 function resetTiming() {
-  timing.request?.abort(); clearTimeout(timing.refresh); clearInterval(timing.live); timing.live = null;
-  timing.seq++; timing.loading = false;
+  stopTimingWork();
   timing.ctx = null; timing.turns.clear(); timing.sigs.clear(); timing.cards.clear(); timing.gaps.clear(); timing.overrides.clear(); timing.order = []; timing.more = false;
   hideTip();
   $('timing-turns').replaceChildren(); $('timing-older').hidden = true; text($('timing-status'), '');
 }
 async function loadTiming(ctx, latest, before) {
-  if (!ctx) return;
+  if (!ctx || !timing.open || context !== ctx) return;
   if (timing.ctx !== ctx) { resetTiming(); timing.ctx = ctx; }
-  if (timing.loading && (before || timing.loadingOlder)) return;
-  timing.request?.abort();
+  if (timing.loading) {
+    if (!before) timing.refreshPending = true;
+    return;
+  }
   const request = timing.request = new AbortController(), seq = ++timing.seq;
-  timing.loading = true; timing.loadingOlder = Boolean(before);
+  timing.loading = true;
   if (!timing.order.length) text($('timing-status'), 'Loading…');
   try {
     const q = before ? '?before=' + encodeURIComponent(before) + '&limit=20' : '?limit=20';
@@ -1618,20 +1626,36 @@ async function loadTiming(ctx, latest, before) {
       if (!timing.order.length) timing.more = page.more;
       for (const id of ids) if (!known.has(id)) timing.order.push(id);
     }
-    if (changed || page.turns.some(t => !DONE.has(t.status))) drawTiming();
+    if (changed) drawTiming();
     if (before) scroll.scrollTop = scroll.scrollHeight - fromBottom;
     else if (stick) scroll.scrollTop = scroll.scrollHeight;
-    const running = page.turns.some(t => !DONE.has(t.status));
-    if (running && !timing.live) timing.live = setInterval(() => scheduleTiming(ctx, 0), 2000);
-    if (!running && timing.live && !timing.order.some(id => !DONE.has(timing.turns.get(id)?.status))) { clearInterval(timing.live); timing.live = null; }
+    timing.liveIds = timing.order.filter(id => !DONE.has(timing.turns.get(id)?.status));
+    // Streaming deltas do not carry Timing data. Advance open bars locally;
+    // structural SSE events and reconnection are what refresh persisted data.
+    if (timing.liveIds.length && !timing.live) timing.live = setInterval(() => {
+      if (timing.open && context === ctx && !document.hidden) tickLiveTiming();
+    }, TIMING_CLOCK_MS);
+    if (!timing.liveIds.length && timing.live) { clearInterval(timing.live); timing.live = null; }
   } catch (error) {
     if (!request.signal.aborted && timing.ctx === ctx) text($('timing-status'), error.message);
-  } finally { if (seq === timing.seq) timing.loading = false; }
+  } finally {
+    if (seq === timing.seq) {
+      timing.loading = false;
+      if (timing.refreshPending) { timing.refreshPending = false; scheduleTiming(ctx, 0); }
+    }
+  }
 }
-function scheduleTiming(ctx, delay = 600) {
+function scheduleTiming(ctx, delay = TIMING_STRUCTURE_MS) {
   if (!timing.open || context !== ctx) return;
+  const due = performance.now() + delay;
+  // Coalesce bursts without postponing the first refresh until the stream goes quiet.
+  if (due >= timing.refreshDue) return;
   clearTimeout(timing.refresh);
-  timing.refresh = setTimeout(() => loadTiming(ctx, true), delay);
+  timing.refreshDue = due;
+  timing.refresh = setTimeout(() => {
+    timing.refresh = null; timing.refreshDue = Infinity;
+    loadTiming(ctx, true);
+  }, delay);
 }
 function drawTiming() {
   const box = $('timing-turns');
@@ -1649,14 +1673,13 @@ function drawTiming() {
     } else timing.gaps.delete(id);
     const wantOpen = timing.overrides.has(id) ? timing.overrides.get(id) : idx >= autoCutoff;
     const collapsed = !wantOpen;
-    const settled = DONE.has(turn.status), sig = timing.sigs.get(id), cached = timing.cards.get(id);
+    const sig = timing.sigs.get(id), cached = timing.cards.get(id);
     let el;
-    if (settled && cached && cached.sig === sig && cached.zoom === timingZoom && cached.collapsed === collapsed) {
+    if (cached && cached.sig === sig && cached.zoom === timingZoom && cached.collapsed === collapsed) {
       el = cached.el;
     } else {
       el = drawTimingTurn(turn, collapsed);
-      if (settled) timing.cards.set(id, {sig, zoom:timingZoom, collapsed, el});
-      else timing.cards.delete(id);
+      timing.cards.set(id, {sig, zoom:timingZoom, collapsed, el});
     }
     items.push(el); previous = turn;
   }
@@ -1672,6 +1695,18 @@ function drawTiming() {
   $('timing-older').hidden = !timing.more;
   text($('timing-scale'), (timingZoom >= 1 ? timingZoom : timingZoom.toFixed(2)) + ' px/s');
   text($('timing-status'), timing.order.length ? (timing.more ? '' : 'Start of session') : 'No turns yet.');
+}
+function tickLiveTiming() {
+  for (const id of timing.liveIds) {
+    const turn = timing.turns.get(id), card = timing.cards.get(id);
+    if (!turn || !card || card.el.contains(document.activeElement) || card.el.contains(activeTipEl)) continue;
+    const scrollLeft = card.el.querySelector('.tt-chart')?.scrollLeft ?? 0;
+    const el = drawTimingTurn(turn, card.collapsed);
+    card.el.replaceWith(el);
+    card.el = el;
+    const chart = el.querySelector('.tt-chart');
+    if (scrollLeft && chart) chart.scrollLeft = scrollLeft;
+  }
 }
 // Use the union of recorded intervals for the axis and elapsed wait. An unknown
 // answer is a point, never evidence of another half-second of waiting.

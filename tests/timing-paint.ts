@@ -154,3 +154,46 @@ export async function timingPaint(page: Page, url: string, root: string, theme: 
       document.querySelector('.tt[data-turn="hist-7"] .tt-excerpt')?.textContent==='Updated turn';
   }))throw Error('Timing refresh did not preserve the settled card and its focus');
 }
+
+export async function timingLive(page: Page, url: string, emit: (event: unknown) => void, disconnect: () => void) {
+  const start = Date.now() / 1000 - 5;
+  let turn = {id:'live',number:1,kind:'prompt',prompt:'Running turn',status:'running',start,end:null as number|null,calls:[],tools:[],approvals:[]};
+  let requests = 0, release: (() => void) | undefined, blocked = false;
+  await page.route('**/api/sessions/s1/timing*', async route => {
+    requests++;
+    const response = {turns:[turn],more:false};
+    if (blocked) await new Promise<void>(resolve => { release = resolve; });
+    await route.fulfill({json:response});
+  });
+  await page.clock.install();
+  await page.goto(url+'#token=synthetic-ui-token');
+  await page.locator('#connection[data-state=live]').waitFor();
+  await page.locator('#timing-toggle').click();
+  const meta = page.locator('.tt[data-turn="live"] .tt-meta');
+  const initial = await meta.innerText();
+  emit({seq:1000,turn_id:'live',type:'assistant.message_delta',data:{deltaContent:'Still streaming'}});
+  await page.clock.fastForward(2500);
+  if(await meta.innerText()===initial || requests!==1)throw Error('Live clock did not advance locally');
+
+  // A burst during a slow request must queue one follow-up, not start or abort more requests.
+  blocked = true;
+  emit({seq:1001,turn_id:'live',type:'assistant.turn_end',data:{}});
+  for(let i=0; !release && i<300; i++)await Bun.sleep(10);
+  if(!release || requests!==2)throw Error('Structural event did not load timing');
+  turn = {...turn,status:'done',end:start+7,prompt:'Settled turn'};
+  for(let i=0; i<10; i++)emit({seq:1002+i,turn_id:'live',type:'app.turn_settled',data:{}});
+  await page.waitForFunction(() => timing.refreshPending);
+  if(Number(requests)!==2)throw Error('Timing started another request while one was in flight');
+  blocked = false; release();
+  await page.locator('.tt-excerpt').getByText('Settled turn',{exact:true}).waitFor();
+  await page.clock.fastForward(2500);
+  if(Number(requests)!==3 || await page.evaluate(() => timing.live !== null))throw Error('Settled turn kept refreshing');
+
+  // A missed structural event is recovered by the existing SSE reconnect path.
+  turn = {...turn,prompt:'Settled while disconnected'};
+  disconnect();
+  await page.locator('#connection[data-state=wait]').getByText('Reconnecting…',{exact:true}).waitFor();
+  await page.clock.fastForward(1200);
+  await page.locator('.tt-excerpt').getByText('Settled while disconnected',{exact:true}).waitFor();
+  if(Number(requests)!==4)throw Error('Reconnect did not reconcile timing exactly once');
+}
