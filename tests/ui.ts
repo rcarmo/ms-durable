@@ -1,6 +1,6 @@
 /** Deterministic UI test against a fixture API. No model calls; run via make test-ui. */
 import { chromium, type Page } from 'playwright';
-import { timingPaint } from './timing-paint';
+import { timingLive, timingPaint } from './timing-paint';
 import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
@@ -43,7 +43,7 @@ let approvals = [pendingApproval];
 let localAccess = false;
 let linkPreviews = {enabled:false,any_domain:false};
 const plan = {revision:1, explanation:'Release checklist', items:[{step:'Inspect',status:'in_progress'}]};
-let emitPlan = () => {}, emitChat = () => {}, emitChatUpdate = (_: unknown) => {};
+let emitPlan = () => {}, emitChat = () => {}, emitChatUpdate = (_: unknown) => {}, disconnectEvents = () => {};
 let timelineListener: ((emit: (event: unknown) => void) => void) | null = null;
 const calls: string[] = [];
 const server = Bun.serve({port: 0, hostname: '127.0.0.1', idleTimeout: 0, async fetch(request) {
@@ -88,6 +88,7 @@ const server = Bun.serve({port: 0, hostname: '127.0.0.1', idleTimeout: 0, async 
     const encode = (s:string) => new TextEncoder().encode(s); c.enqueue(encode(': open\n\n'));
     if (path.includes('/s1/')) {
       emitChatUpdate = event => c.enqueue(encode('data: ' + JSON.stringify(event) + '\n\n'));
+      disconnectEvents = () => c.close();
       timelineListener?.(emitChatUpdate);
     }
     if (path.includes('/s1/')) emitChat = () => c.enqueue(encode('data: ' + JSON.stringify({seq:9001, turn_id:'t1', type:'app.chat_sent',data:{tool_call_id:'chat-call',destination:'@build',message:'Check the build.'}}) + '\n\n'));
@@ -172,6 +173,7 @@ try {
     } finally { localAccess = false; }
   });
   for (const scheme of ['light','dark'] as const) await run('Timing chart paint: '+scheme,{width:1250,height:680},scheme,page=>timingPaint(page,url,root,scheme));
+  await run('Timing clock and structural refresh', {width:1250,height:680}, 'light', page=>timingLive(page,url,event=>emitChatUpdate(event),()=>disconnectEvents()));
   await run('desktop dark: transcript, activity, approval, context', {width: 1280, height: 860}, 'dark', async page => {
     await page.goto(url);
     await page.screenshot({path: root + '/auth.png'});
